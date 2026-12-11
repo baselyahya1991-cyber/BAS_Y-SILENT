@@ -1,5 +1,4 @@
-
-name: Build BAS_Y-SILENT APK
+name: Build BAS-Y-SILENT APK
 
 on:
   workflow_dispatch:
@@ -27,10 +26,15 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
+      - name: Accept Android licenses
+        run: |
+          set -e
+          yes | sdkmanager --licenses > /dev/null || true
+
       - name: Install Android SDK packages
         run: |
-          yes | sdkmanager --licenses
-          sdkmanager --install \
+          set -e
+          sdkmanager \
             "platform-tools" \
             "platforms;android-34" \
             "platforms;android-35" \
@@ -40,139 +44,134 @@ jobs:
             "build-tools;36.0.0"
 
       - name: Find and extract project ZIP
+        id: project
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP_FILE="$(find "$GITHUB_WORKSPACE" \
-            -type f -iname '*.zip' \
-            -not -path '*/.git/*' \
-            -print -quit)"
+          ZIP_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*.zip' | head -n 1)"
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: No ZIP file found in repository."
+            echo "ERROR: No ZIP file found."
             exit 1
           fi
 
           echo "Found ZIP: $ZIP_FILE"
 
           EXTRACT_DIR="$RUNNER_TEMP/bas-y-silent-project"
-          mkdir -p "$EXTRACT_DIR"
 
+          mkdir -p "$EXTRACT_DIR"
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
 
           echo "ZIP extracted successfully."
 
-          GRADLEW="$(find "$EXTRACT_DIR" \
-            -type f -name gradlew \
-            -print -quit)"
+          SETTINGS_FILE="$(find "$EXTRACT_DIR" -maxdepth 5 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1)"
 
-          if [ -z "$GRADLEW" ]; then
-            echo "ERROR: Gradle wrapper (gradlew) not found."
-            echo "The ZIP may not contain a complete Android project."
-            find "$EXTRACT_DIR" -maxdepth 3 -type f | head -100
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: Gradle settings file not found."
+            find "$EXTRACT_DIR" -maxdepth 4 -type f | head -n 80
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$GRADLEW")"
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+
+          if [ ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties" ]; then
+            echo "ERROR: Gradle wrapper properties not found."
+            exit 1
+          fi
 
           echo "Project directory: $PROJECT_DIR"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare Gradle and debug signing
+      - name: Read required Gradle version
+        id: gradle_info
         shell: bash
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_DIR"
+          PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
+          PROPERTIES="$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties"
 
-          chmod +x ./gradlew
+          DISTRIBUTION_URL="$(grep '^distributionUrl=' "$PROPERTIES" | head -n 1 | cut -d= -f2-)"
 
-          mkdir -p "$HOME/.android"
+          GRADLE_VERSION="$(echo "$DISTRIBUTION_URL" | sed -nE 's#.*gradle-([0-9][0-9A-Za-z.+-]*)-(bin|all)\.zip.*#\1#p')"
 
-          if [ ! -f "$HOME/.android/debug.keystore" ]; then
-            keytool -genkeypair \
-              -v \
-              -keystore "$HOME/.android/debug.keystore" \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-          # Prepare debug keystores if the project explicitly references them.
-          while IFS= read -r GRADLE_FILE; do
-            if grep -q 'debug\.keystore' "$GRADLE_FILE"; then
-              TARGET_DIR="$(dirname "$GRADLE_FILE")"
-              if [ ! -f "$TARGET_DIR/debug.keystore" ]; then
-                keytool -genkeypair \
-                  -v \
-                  -keystore "$TARGET_DIR/debug.keystore" \
-                  -storepass android \
-                  -alias androiddebugkey \
-                  -keypass android \
-                  -keyalg RSA \
-                  -keysize 2048 \
-                  -validity 10000 \
-                  -dname "CN=Android Debug,O=Android,C=US"
-              fi
-            fi
-          done < <(find . -type f \( \
-            -name 'build.gradle' -o \
-            -name 'build.gradle.kts' \
-          \))
-
-      - name: Build Debug APK
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$PROJECT_DIR"
-
-          EXTRA_ARGS=()
-
-          GOOGLE_SERVICES="$(find . \
-            -type f -name 'google-services.json' \
-            -not -path '*/build/*' \
-            -print -quit)"
-
-          if [ -z "$GOOGLE_SERVICES" ]; then
-            echo "google-services.json not found."
-            echo "Skipping Google Services processing for this build."
-            EXTRA_ARGS+=("-x" "processDebugGoogleServices")
-          fi
-
-          ./gradlew \
-            --no-daemon \
-            --stacktrace \
-            assembleDebug \
-            "${EXTRA_ARGS[@]}"
-
-      - name: Collect APK files
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$GITHUB_WORKSPACE/apk-output"
-
-          find "$PROJECT_DIR" \
-            -type f \
-            -path '*/build/outputs/apk/*/*.apk' \
-            -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
-
-          if ! find "$GITHUB_WORKSPACE/apk-output" \
-            -maxdepth 1 -type f -name '*.apk' | grep -q .; then
-            echo "ERROR: No APK file was generated."
+          if [ -z "$GRADLE_VERSION" ]; then
+            echo "ERROR: Could not detect Gradle version."
+            cat "$PROPERTIES"
             exit 1
           fi
 
-          echo "Generated APK files:"
-          ls -lh "$GITHUB_WORKSPACE/apk-output/"
+          echo "Detected Gradle version: $GRADLE_VERSION"
+          echo "gradle_version=$GRADLE_VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Upload APK artifact
+      - name: Set up required Gradle version
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.gradle_info.outputs.gradle_version }}
+
+      - name: Check Firebase configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
+          FIREBASE_FILE="$PROJECT_DIR/app/google-services.json"
+
+          if [ ! -f "$FIREBASE_FILE" ]; then
+            echo "ERROR: app/google-services.json is missing."
+            exit 1
+          fi
+
+          python3 -m json.tool "$FIREBASE_FILE" > /dev/null
+
+          echo "Firebase configuration exists and contains valid JSON."
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
+
+          cd "$PROJECT_DIR"
+
+          echo "Using Gradle version:"
+          gradle --version
+
+          echo "Starting Android build..."
+
+          gradle \
+            --no-daemon \
+            --stacktrace \
+            assembleDebug
+
+          echo "Build completed."
+
+      - name: Collect APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
+          OUTPUT_DIR="$GITHUB_WORKSPACE/apk-output"
+
+          mkdir -p "$OUTPUT_DIR"
+
+          APK_FILE="$(find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/*' -name '*.apk' | head -n 1)"
+
+          if [ -z "$APK_FILE" ]; then
+            echo "ERROR: APK file was not generated."
+            find "$PROJECT_DIR" -type d -path '*/build/outputs/*'
+            exit 1
+          fi
+
+          cp "$APK_FILE" "$OUTPUT_DIR/BAS-Y-SILENT.apk"
+
+          echo "APK successfully collected:"
+          ls -lh "$OUTPUT_DIR"
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: BAS-Y-SILENT-APK
